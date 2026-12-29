@@ -13,40 +13,67 @@ There are two options: do inference using Google Colab or a local installation w
 
 ## Google Colab notebook for small-scale inference
 
-This self-contained notebook will do inference on input protein sequences
+This self-contained colab notebook will do inference on input protein sequences:
 
-https://colab.research.google.com/drive/1ptQTyC22ExxJ3BnSK6dnPaCeg7J8i3le#scrollTo=CJm12VgOiDfj
+https://colab.research.google.com/github/microsoft/seq2symm/blob/main/src/seq2symm_colab.ipynb
 
-## Conda environment for local installation and large-scale inference and training
+## Local installation (Python 3.10–3.12 / pip or uv)
 
-Dependencies are in the yaml file esm2_finetune.yaml
-
-```
-conda env create --name esm2 --file=esm2_finetune.yaml
+```bash
+pip install -r requirements.txt
+pip install -e .
 ```
 
 # Downloads
 
-  0. Latest model trained in March 2025 (please look under 3. for the model used for all the results in the paper)
-      https://drive.google.com/file/d/1Hk4idiCGNnn5B0KUTCsnMtv1vtvWb6lh/view?usp=sharing
+  1. Trained model checkpoints (`Seq2Symm_weightedSampler_marginLoss.ckpt`, `Seq2Symm_with_BCEWithLogitsLoss.ckpt`), datasets, and predictions on Zenodo (latest version):
+      https://doi.org/10.5281/zenodo.14659967
 
-  2.  the predictions from the model on various datasets, predictions on proteomes
-      http://files.ipd.uw.edu/pub/seq2symm/predictions.zip
-  
-  3.  Seq2Symm model from the Nature Communications, 2025 paper
-      http://files.ipd.uw.edu/pub/seq2symm/ESM2_model.ckpt
+  2. Trained model checkpoints, datasets (`pdb_chain_sequences.tsv`), predictions from the model on various datasets, and predictions on proteomes (Google Drive mirror):
+      https://drive.google.com/drive/folders/1DyLKp5B_xDo3zkhJEWwogs9zAwvo9-O9
 
-  4.  data download links are here
+  3. Some dataset download links are here:
       https://github.com/microsoft/seq2symm/tree/main/datasets
-
-      All code, datasets, model, predictions are also available on Zenodo: http://doi.org/10.5281/zenodo.14659968
       
 
 # Training the model
 
+First, download the Zenodo metadata/splits (`datasets.zip`) and fetch the corresponding PDB sequences into `datasets/pdb_chain_sequences.tsv` (read directly by `src/data_loader.py`):
+
+```bash
+python src/prepare_datasets.py --data_dir datasets/
 ```
-python src/finetune.py --meta_data_file ../datasets/homomer_pdbids_hash_clusterid_labels_sampled.csv --data_dir ../datasets/ --model_dir models/ --output_model seq2symm --output_dir outputs/seq2symm --bs 16 --data_splits_file ../datasets/train_val_test_splits.pkl --limit 65536 --granularity 3 --n_classes 20 --n_epoch 100 --weighted_sampler 1
+
+Then run training:
+
+```bash
+python src/finetune.py \
+  --meta_data_file datasets/homomer_pdbids_hash_clusterid_labels_after_sampling.csv \
+  --eval_meta_data_file datasets/homomer_pdbids_hash_clusterid_labels_fullset.csv \
+  --data_dir datasets/ \
+  --model_dir models/ \
+  --output_model seq2symm \
+  --output_dir outputs/seq2symm \
+  --bs 32 \
+  --accumulate_grad_batches 4 \
+  --lr 5e-4 \
+  --l2_coeff 0.01 \
+  --data_splits_file datasets/train_val_test_splits.pkl \
+  --limit 131072 \
+  --granularity 3 \
+  --n_classes 20 \
+  --n_epoch 6 \
+  --weighted_sampler 1 \
+  --use_margin_loss 1 \
+  --margin_loss_weight 0.05 \
+  --margin_loss_reduction sum
 ```
+
+Notes:
+* **Dataset preparation:** `src/prepare_datasets.py` downloads `datasets.zip` from Zenodo (`https://doi.org/10.5281/zenodo.14659967`) and retrieves sequences from RCSB PDB (`pdb_seqres.txt.gz`, RCSB GraphQL for mmCIF `label_asym_id` chains, and RCSB obsolete mmCIF archives), writing `datasets/pdb_chain_sequences.tsv`. Alternatively, you can download the prebuilt `pdb_chain_sequences.tsv` snapshot directly from the Google Drive mirror (`https://drive.google.com/drive/folders/1DyLKp5B_xDo3zkhJEWwogs9zAwvo9-O9`) into `datasets/`. Pass `--write_fastas` if you also want individual `<data_dir>/fastas/<chainid[1:3]>/<chainid_base>.fasta` files.
+* **Eval metadata auto-detection:** `--eval_meta_data_file` is optional when `homomer_pdbids_hash_clusterid_labels_fullset.csv` sits alongside `homomer_pdbids_hash_clusterid_labels_after_sampling.csv` (it is auto-detected to resolve canonical cluster IDs for oversampled training rows and build full deduplicated validation/test splits).
+* **GPU memory & effective batch size:** `src/finetune.py` trains in FP32 by default. The command above gives an effective batch size of 128 on 1 GPU (`--bs 32 --accumulate_grad_batches 4`); on GPUs with less than 80 GB VRAM, reduce `--bs` and increase `--accumulate_grad_batches` proportionally (for example, `--bs 8 --accumulate_grad_batches 16`), or reduce `--accumulate_grad_batches` proportionally when using multiple GPUs.
+* **Model variants:** The command above reproduces `Seq2Symm_weightedSampler_marginLoss.ckpt`. To reproduce `Seq2Symm_with_BCEWithLogitsLoss.ckpt`, pass `--weighted_sampler 0 --use_margin_loss 0`.
 
 # Predicting using the model
 
@@ -56,20 +83,21 @@ A jupyter notebook is available at src/load_chkpt_and_predict.ipynb that shows e
 ## Predicting via command line
 This script is available courtesy of <a href="https://github.com/MoritzErtelt">Moritz Ertlet</a>: 
 
-The  `src/predict_oligmerization.py` script predicts the oligomerization states of protein sequences provided in a FASTA file, outputting the probabilities for each symmetry state with a probability >= 1%.
+The `src/predict_oligomerization.py` script predicts the oligomerization states of protein sequences provided in a FASTA file, outputting the per-class sigmoid probabilities (multi-label classification) for each symmetry state with a probability >= 1% (configurable via `-threshold`).
 ```
-python predict_oligomerization.py -input_file <input_fasta> -chkpt_file <model_checkpoint> [-output_file <results.csv>] [-batch_size <n>]
+python src/predict_oligomerization.py -input_file <input_fasta> -chkpt_file <model_checkpoint> [-output_file <results.csv>] [-batch_size <n>] [-threshold <p>]
 ```
 * `-input_file`: Path to the input FASTA file containing the sequences for prediction (required).
 * `-chkpt_file`: Path to the model checkpoint file (required).
 * `-output_file`: Path to save the prediction results as a CSV file (default: ./results.csv).
 * `-batch_size`: Batch size for processing sequences (default: 1).
+* `-threshold`: Minimum predicted sigmoid probability to include in output (default: 0.01).
 
 Example output:
 ```
-fasta_id, predicted_oligomerization_state
-ID1, "{'C1': 0.9, 'C2': 0.1, 'Other': 0.001}"
-ID2, "{'C4': 0.85, 'C6': 0.15, 'D3': 0.01}"
+fasta_id,predicted_oligomerization_state
+ID1,"{'C1': 0.9, 'C2': 0.1}"
+ID2,"{'C4': 0.85, 'C6': 0.15, 'D3': 0.01}"
 ```
 Which you can load with pandas like this:
 ```

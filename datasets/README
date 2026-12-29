@@ -2,14 +2,16 @@
 Datasets:
 Note: all datasets are also available on a Zenodo repository here, including the source data for all figures and the supplementary information: 
 
-latest version: https://zenodo.org/records/14681124
-link to zenodo repo: http://doi.org/10.5281/zenodo.14659968
+latest version: https://zenodo.org/records/25371957
+link to zenodo repo: https://doi.org/10.5281/zenodo.14659967
 
   1.  The homo-oligomer PDB ids with the labels were downloaded from the PDB: https://www.rcsb.org/ 
-      This labeled data and the train/val/test splits can be downloaded here: 
-        http://files.ipd.uw.edu/pub/seq2symm/datasets.zip
+      This labeled data and the train/val/test splits can be downloaded from Zenodo (https://doi.org/10.5281/zenodo.14659967) or Google Drive (https://drive.google.com/drive/folders/1DyLKp5B_xDo3zkhJEWwogs9zAwvo9-O9).
 
       The protein sequences corresponding to the PDB ids in homo-oligomer dataset can be obtained from: https://www.rcsb.org/
+      You can download both the Zenodo metadata/splits and all PDB sequences automatically via:
+      `python src/prepare_datasets.py --data_dir datasets/`
+      (or download the prebuilt `pdb_chain_sequences.tsv` snapshot directly from Google Drive: https://drive.google.com/drive/folders/1DyLKp5B_xDo3zkhJEWwogs9zAwvo9-O9).
   
   2.  Test sets:
       The denovo and UniFold evaluation datasets are from prior published work and cited in the Supplementary material. The links to the publications from where these datasets were downloaded are below:
