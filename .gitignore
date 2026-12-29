@@ -396,3 +396,14 @@ FodyWeavers.xsd
 
 # JetBrains Rider
 *.sln.iml
+
+# Python / local runtime artifacts
+.venv/
+*.egg-info/
+.pytest_cache/
+lightning_logs/
+models/
+outputs/
+*.ckpt
+datasets/datasets/
+datasets/*.zip

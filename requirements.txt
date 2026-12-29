@@ -1,0 +1,9 @@
+torch>=2.0
+fair-esm>=2.0.0
+lightning>=2.0.2
+torchmetrics>=0.11.0
+biopython>=1.80
+numpy>=1.23
+pandas>=1.5
+scipy>=1.9
+scikit-learn>=1.2

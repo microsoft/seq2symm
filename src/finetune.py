@@ -4,6 +4,7 @@
 from __future__ import print_function
 from __future__ import division
 import argparse
+import contextlib
 import math
 from sklearn import metrics
 import torch
@@ -16,6 +17,7 @@ import os, numpy as np
 import pickle
 
 import esm
+from esm.model.esm2 import ESM2
 
 from torch import Tensor
 
@@ -39,7 +41,7 @@ from torchmetrics.classification import Precision, Recall, AveragePrecision, Con
 
 
 from lightning.pytorch.callbacks import ModelCheckpoint
-from pytorch_lightning.loggers import CSVLogger
+from lightning.pytorch.loggers import CSVLogger
 
 
 N_PRINT_TRAIN = 500
@@ -154,55 +156,62 @@ except ImportError:
 
 
 class MultiLabelRankingLossWithIndicatorTarget(nn.Module):
-    def __init__(self, margin=1.0):
+    def __init__(self, margin=1.0, reduction="sum"):
         super(MultiLabelRankingLossWithIndicatorTarget, self).__init__()
         self.margin = margin
+        self.reduction = reduction
+
     def forward(self, logits, target):
-        # Apply sigmoid to logits to get probabilities
-        probs = torch.sigmoid(logits)
-        # Calculate ranking loss for each sample
-        ranking_loss = 0
+        # Matches Eq. 1: pairwise hinge loss directly on unbounded model logits y' in R^C
+        ranking_loss = logits.new_tensor(0.0)
         for i in range(logits.shape[0]):
-            # Indices of positive and negative labels
-            positive_indices = target[i].nonzero().view(-1)
-            negative_indices = (1 - target[i]).nonzero().view(-1)         
-            positive_vals = [probs[i,p] for p in positive_indices]
-            negative_vals = [probs[i,n] for n in negative_indices]
-            # Calculate pairwise ranking loss for positive and negative pairs
-            pairs = torch.tensor(list(product(positive_vals, negative_vals)))  
-            ranking_loss += F.margin_ranking_loss(input1=pairs[:,0],  ## max(0, input1-input2)
-                                                input2=pairs[:,1], 
-                                                target=torch.ones(pairs.shape[0]), margin=self.margin)
+            pos_mask = target[i] > 0
+            neg_mask = ~pos_mask
+            pos_vals = logits[i, pos_mask]
+            neg_vals = logits[i, neg_mask]
+            if pos_vals.numel() == 0 or neg_vals.numel() == 0:
+                continue
+            p_grid, n_grid = torch.meshgrid(pos_vals, neg_vals, indexing="ij")
+            p_flat = p_grid.reshape(-1)
+            n_flat = n_grid.reshape(-1)
+            ranking_loss = ranking_loss + F.margin_ranking_loss(
+                input1=p_flat,
+                input2=n_flat,
+                target=torch.ones_like(p_flat),
+                margin=self.margin,
+                reduction=self.reduction,
+            )
         # Average the ranking loss over the batch
-        ranking_loss /= logits.shape[0]
-        return ranking_loss
+        return ranking_loss / logits.shape[0]
 
-
-from itertools import product
 
 class MultiLabelRankingLossWithSoftTarget(nn.Module):
-    def __init__(self, margin=1.0):
+    def __init__(self, margin=1.0, reduction="sum"):
         super(MultiLabelRankingLossWithSoftTarget, self).__init__()
         self.margin = margin
+        self.reduction = reduction
+
     def forward(self, logits, target):
         n_classes = target.shape[1]
-        assert (n_classes > 1)
-        # Apply sigmoid to logits to get probabilities
-        probs = torch.sigmoid(logits)
-        # Calculate ranking loss for each sample
-        ranking_loss = 0
-        for i in range(logits.shape[0]):            
-            # Generate all pairs of elements
-            pairs = list(product(range(n_classes), repeat=2))
-            # Filter pairs where x > y
-            valid_pairs = torch.tensor([(probs[i, x], probs[i, y]) for x, y in pairs if target[i][x] > target[i][y]])
-            # Calculate pairwise ranking loss
-            ranking_loss += F.margin_ranking_loss(input1=valid_pairs[:,0], 
-                                                input2=valid_pairs[:,1], 
-                                                target=torch.ones(valid_pairs.shape[0]), margin=self.margin)
+        assert n_classes > 1
+        # Pairwise hinge loss directly on unbounded model logits y' in R^C
+        ranking_loss = logits.new_tensor(0.0)
+        for i in range(logits.shape[0]):
+            pair_mask = target[i].unsqueeze(1) > target[i].unsqueeze(0)
+            if not pair_mask.any():
+                continue
+            pos_idx, neg_idx = pair_mask.nonzero(as_tuple=True)
+            p_flat = logits[i, pos_idx]
+            n_flat = logits[i, neg_idx]
+            ranking_loss = ranking_loss + F.margin_ranking_loss(
+                input1=p_flat,
+                input2=n_flat,
+                target=torch.ones_like(p_flat),
+                margin=self.margin,
+                reduction=self.reduction,
+            )
         # Average the ranking loss over the batch
-        ranking_loss /= logits.shape[0]
-        return ranking_loss
+        return ranking_loss / logits.shape[0]
 
 
 class RobertaLMHead(nn.Module):
@@ -322,62 +331,86 @@ class MultiheadedNoSharedRobertaLMHead(nn.Module):
 
 class ESMFinetuner(LightningModule):
     ## params: n_classes=17, n_epoch=100, lr=1.0e-4, l2_coeff=1.0e-2, interactive=False):
-    def __init__(self, params, **kwargs: Any) -> None:  
+    def __init__(self, params, load_pretrained_backbone: bool = True, **kwargs: Any) -> None:  
 
         super().__init__()
 
         self.params = params
-        if hasattr(params, 'test_mode') and not(params.test_mode):
-            self.n_classes = params.n_classes
-            self.model_dir = params.model_dir
-            self.output_model = params.output_model
-            self.n_epoch = params.n_epoch
-            self.init_lr = params.lr
-            self.l2_coeff = params.l2_coeff
-            self.port = params.port
+        self.n_classes = getattr(params, 'n_classes', 20)
+        self.n_epoch = getattr(params, 'n_epoch', 1)
+        self.batch_size = getattr(params, 'bs', 1)
+        num_layers_frozen = getattr(params, 'num_layers_frozen', 31)
+
+        if not getattr(params, 'test_mode', False):
+            self.model_dir = getattr(params, 'model_dir', 'models')
+            self.output_model = getattr(params, 'output_model', 'seq2symm')
+            self.init_lr = getattr(params, 'lr', 1e-5)
+            self.l2_coeff = getattr(params, 'l2_coeff', 1e-2)
+            self.port = getattr(params, 'port', 12345)
             self.ACCUM_STEP = 1
-            self.batch_size = params.bs
             print('Batch size: ',self.batch_size)
-            self.model = self.config_model(params.num_layers_frozen)
+            self.model = self.config_model(num_layers_frozen, load_pretrained_backbone=load_pretrained_backbone)
             self.set_loss_and_metrics()
         else:
-            self.n_classes = params.n_classes
-            self.n_epoch = params.n_epoch
-            self.batch_size = params.bs
-            self.model = self.config_model(params.num_layers_frozen)
+            self.model = self.config_model(num_layers_frozen, load_pretrained_backbone=load_pretrained_backbone)
 
-
-        """## HACK TO GET IT TO PREDICT ON TRAINING DATA
-        params.weighted_sampler = 0
-        self.params.weighted_sampler = 0
-        self.params.batch_size = 48
-        params.bs = 48
-
-        #self.set_loss_and_metrics()
-        ############## """
+    @classmethod
+    def load_from_checkpoint(
+        cls,
+        checkpoint_path,
+        map_location=None,
+        hparams_file=None,
+        strict=None,
+        weights_only=None,
+        **kwargs: Any,
+    ):
+        if map_location is None and not torch.cuda.is_available():
+            map_location = torch.device("cpu")
+        kwargs.setdefault("load_pretrained_backbone", False)
+        load_kwargs = {}
+        if weights_only is not None:
+            load_kwargs["weights_only"] = weights_only
+        safe_globals_ctx = (
+            torch.serialization.safe_globals([argparse.Namespace])
+            if hasattr(torch.serialization, "safe_globals")
+            else contextlib.nullcontext()
+        )
+        with safe_globals_ctx:
+            return super().load_from_checkpoint(
+                checkpoint_path,
+                map_location=map_location,
+                hparams_file=hparams_file,
+                strict=strict,
+                **load_kwargs,
+                **kwargs,
+            )
 
 
     def set_loss_and_metrics(self):
-        if self.params.use_margin_loss:
-            if self.params.use_soft_labels:
+        use_margin_loss = getattr(self.params, 'use_margin_loss', False)
+        use_soft_labels = getattr(self.params, 'use_soft_labels', False)
+        margin_reduction = getattr(self.params, 'margin_loss_reduction', 'sum')
+        self.margin_loss_weight = float(getattr(self.params, 'margin_loss_weight', 1.0))
+        if use_margin_loss:
+            if use_soft_labels:
                 self.loss = nn.CrossEntropyLoss() 
-                self.margin_loss = MultiLabelRankingLossWithSoftTarget()
+                self.margin_loss = MultiLabelRankingLossWithSoftTarget(reduction=margin_reduction)
             else:
                 self.loss = nn.BCEWithLogitsLoss()        
-                self.margin_loss = MultiLabelRankingLossWithIndicatorTarget()
+                self.margin_loss = MultiLabelRankingLossWithIndicatorTarget(reduction=margin_reduction)
         else:
             self.loss = nn.BCEWithLogitsLoss()        
 
         self.train_metrics_set1 = MetricCollection(
             [
-                AveragePrecision(task="multilabel", num_labels=self.n_classes, num_classes=self.n_classes, average='none')              
+                AveragePrecision(task="multilabel", num_labels=self.n_classes, average='none')              
             ],
             prefix="train_set1",
         )
         self.train_metrics_set2 = MetricCollection(
             [
-                Precision(task="multilabel", num_labels=self.n_classes, num_classes=self.n_classes, average='none'),
-                Recall(task="multilabel", num_labels=self.n_classes, num_classes=self.n_classes, average='none')
+                Precision(task="multilabel", num_labels=self.n_classes, average='none'),
+                Recall(task="multilabel", num_labels=self.n_classes, average='none')
             ],
             prefix="train_set2",
         )
@@ -386,11 +419,21 @@ class ESMFinetuner(LightningModule):
         self.val_metrics_set2 = self.train_metrics_set2.clone(prefix="val_set2")
         self.test_metrics_set1 = self.train_metrics_set1.clone(prefix="test_set1")
         self.test_metrics_set2 = self.train_metrics_set2.clone(prefix="test_set2")       
-        self.save_hyperparameters()
+        self.save_hyperparameters(ignore=["load_pretrained_backbone"])
 
 
-    def config_model(self, num_layers_frozen):
-        esm2_model, alphabet = esm.pretrained.esm2_t33_650M_UR50D()
+    def config_model(self, num_layers_frozen, load_pretrained_backbone: bool = True):
+        if load_pretrained_backbone:
+            esm2_model, alphabet = esm.pretrained.esm2_t33_650M_UR50D()
+        else:
+            alphabet = esm.data.Alphabet.from_architecture("ESM-1b")
+            esm2_model = ESM2(
+                num_layers=33,
+                embed_dim=ESM2_EMBEDDINGS_SIZE,
+                attention_heads=20,
+                alphabet=alphabet,
+                token_dropout=True,
+            )
         esm2_model.lm_head = RobertaLMHead(embed_dim=ESM2_EMBEDDINGS_SIZE, hidden_dim=256,
             output_dim=self.n_classes, dropout_rate=0.2)
 
@@ -449,11 +492,11 @@ class ESMFinetuner(LightningModule):
         logits_homomer = output['logits']
         loss = self.loss(logits_homomer, y)
 
-        if self.params.use_margin_loss:
+        if getattr(self.params, 'use_margin_loss', False):
             loss2 = self.margin_loss(logits_homomer, y)
-            loss = loss + loss2
+            loss = loss + getattr(self, 'margin_loss_weight', 1.0) * loss2
 
-        if self.params.use_soft_labels:
+        if getattr(self.params, 'use_soft_labels', False):
             y_soft = y.clone()
             y = (y>0).int()
 
@@ -494,11 +537,11 @@ class ESMFinetuner(LightningModule):
         logits_homomer = output['logits']
         loss = self.loss(logits_homomer, y)
 
-        if self.params.use_margin_loss:
+        if getattr(self.params, 'use_margin_loss', False):
             loss2 = self.margin_loss(logits_homomer, y)
-            loss = loss + loss2        
+            loss = loss + getattr(self, 'margin_loss_weight', 1.0) * loss2        
 
-        if self.params.use_soft_labels:
+        if getattr(self.params, 'use_soft_labels', False):
             y_soft = y.clone()
             y = (y>0).int()
 
@@ -531,11 +574,11 @@ class ESMFinetuner(LightningModule):
         output = self(x)
         logits_homomer = output['logits']
         loss = self.loss(logits_homomer, y)
-        if self.params.use_margin_loss:
+        if getattr(self.params, 'use_margin_loss', False):
             loss2 = self.margin_loss(logits_homomer, y)
-            loss = loss + loss2        
+            loss = loss + getattr(self, 'margin_loss_weight', 1.0) * loss2        
 
-        if self.params.use_soft_labels:
+        if getattr(self.params, 'use_soft_labels', False):
             y_soft = y.clone()
             y = (y>0).int()        
 
@@ -579,11 +622,12 @@ class ESMFinetuner(LightningModule):
             for val in metrics_dict.values()
         ]).tolist()
         res = [epoch] + res
-        
-        with open(format("%s/%s_results.csv" % (self.params.output_dir, prefix)),'a') as fin:
+
+        output_dir = getattr(self.params, 'output_dir', './outputs')
+        os.makedirs(output_dir, exist_ok=True)
+        with open(os.path.join(output_dir, f"{prefix}_results.csv"), 'a') as fin:
             fin.write(",".join([str(x) for x in res]))
             fin.write('\n')
-            fin.close()
 
 
     @torch.no_grad()
@@ -661,24 +705,17 @@ def compute_sklearn_metrics_old(list_of_tuples, splitid, granularity, out_dir):
 def compute_sklearn_metrics(list_of_tuples, splitid, params):
     y_true = []
     y_pred = []
-    y_true_cnf = []
-    y_pred_cnf = []    
     for pdbid, pred, label in list_of_tuples:
-        y_true.append(label)
-        y_pred.append(pred)
-        if torch.sum(label) == 1:
-            y_true_cnf.append(label)
-            y_pred_cnf.append(pred)
+        y_true.append(label.detach().cpu() if isinstance(label, torch.Tensor) else torch.as_tensor(label))
+        y_pred.append(pred.detach().cpu() if isinstance(pred, torch.Tensor) else torch.as_tensor(pred))
     y_pred = torch.row_stack(y_pred)
     y_true = torch.row_stack(y_true)
 
-    if params.use_soft_labels:
-        y_soft = y_true.clone()
-        y_true = (y_true>0).int()
+    if getattr(params, 'use_soft_labels', False):
+        y_true = (y_true > 0).int()
 
-    aucpr = metrics.average_precision_score(y_true=y_true, y_score=y_pred,average=None)
-    print(splitid,'size:',y_pred.shape,'[sklearn] Average Precision Score:\n',aucpr)
-    aucpr = 0.0
+    aucpr = metrics.average_precision_score(y_true=y_true.numpy(), y_score=y_pred.numpy(), average=None)
+    print(splitid, 'size:', y_pred.shape, '[sklearn] Average Precision Score:\n', aucpr)
     if params.granularity == COARSE:
         label_map = coarse_label_to_symm_map
     elif params.granularity == FINE:
@@ -686,9 +723,11 @@ def compute_sklearn_metrics(list_of_tuples, splitid, params):
     else:
         label_map = joint_label_to_symm_map
     labels_in_this_split = [label_map[l] for l in range(y_true.shape[1])]
-    y_pred = (torch.sigmoid(y_pred) >= 0.5).float()  
-    report = metrics.classification_report(y_true=y_true, y_pred=y_pred, target_names=labels_in_this_split, zero_division=0)
-    print('[sklearn] Performance on:',splitid,'\n',report)
+    y_pred_bin = (torch.sigmoid(y_pred) >= 0.5).float().numpy()
+    report = metrics.classification_report(
+        y_true=y_true.numpy(), y_pred=y_pred_bin, target_names=labels_in_this_split, zero_division=0
+    )
+    print('[sklearn] Performance on:', splitid, '\n', report)
 
 
 
@@ -696,55 +735,75 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('--data_dir', type=str, required=True, help='path to training directory')
     parser.add_argument('--model_dir', type=str, required=True, help='model directory name')
-    parser.add_argument('--output_model', type=str, required=False, help='output prefix for model')
+    parser.add_argument('--output_model', type=str, default='seq2symm', required=False, help='output prefix for model')
     parser.add_argument('--output_dir', type=str, required=True, help='output directory to save predictions')
-    parser.add_argument('--meta_data_file', type=str, required=True, help='path to metadata file')
-    parser.add_argument('--bs', type=int, default=2, required=False, help='batch size')
+    parser.add_argument('--meta_data_file', type=str, required=True, help='path to training metadata file')
+    parser.add_argument('--eval_meta_data_file', type=str, default=None, required=False, help='optional fullset metadata CSV for canonical cluster IDs and val/test splits (auto-detected if sibling fullset.csv exists)')
+    parser.add_argument('--bs', type=int, default=32, required=False, help='batch size')
+    parser.add_argument('--accumulate_grad_batches', type=int, default=4, required=False, help='gradient accumulation steps')
     parser.add_argument('--data_splits_file', type=str, required=True, help='file containing training, validation and test clusterid splits')
-    parser.add_argument('--lr', type=float, default=1e-5, required=False, help='learning rate')
-    parser.add_argument('--l2_coeff', type=float, default=1e-1, required=False, help='l2 regularization coeff')
-    parser.add_argument('--n_classes', type=int, default=18, required=False, help='number of classes')
-    parser.add_argument('--n_epoch', type=int, default=2, required=False, help='number of epochs to train for')
+    parser.add_argument('--lr', type=float, default=5e-4, required=False, help='learning rate')
+    parser.add_argument('--l2_coeff', type=float, default=1e-2, required=False, help='l2 regularization coeff')
+    parser.add_argument('--n_classes', type=int, default=20, required=False, help='number of classes')
+    parser.add_argument('--n_epoch', type=int, default=6, required=False, help='number of epochs to train for')
     parser.add_argument('--port', type=int, default=12345, required=False, help='port number')
-    parser.add_argument('--limit', type=int, default=65536, required=False, help='limit size of dataset per gpu')
-    parser.add_argument('--weighted_sampler', type=int, default=0, required=False, help='use weighted sampler for training [0=None, 1=cluster-size-based]')
+    parser.add_argument('--limit', type=int, default=131072, required=False, help='limit size of dataset per epoch')
+    parser.add_argument('--weighted_sampler', type=int, default=1, required=False, help='use weighted sampler for training [0=None, 1=cluster-size-based]')
     parser.add_argument('--num_layers_frozen', type=int, default=31, required=False, help='number of layers to freeze in ESM2')
-    parser.add_argument('--granularity', type=int, required=True, default=2, help='coarse=1 fine=2 both=3')    
+    parser.add_argument('--granularity', type=int, required=False, default=3, help='coarse=1 fine=2 both=3')    
     parser.add_argument('--use_soft_labels', type=int, required=False, default=0, help='use soft labels or not')    
-    parser.add_argument('--use_margin_loss', type=int, required=False, default=0, help='use margin loss')    
+    parser.add_argument('--use_margin_loss', type=int, required=False, default=1, help='use Eq. 1 pairwise margin ranking loss')    
+    parser.add_argument('--margin_loss_weight', type=float, required=False, default=0.05, help='weight multiplier lambda on Eq. 1 margin loss (0.05 recommended for sum; 0.5 for mean)')
+    parser.add_argument('--margin_loss_reduction', type=str, choices=['sum', 'mean'], required=False, default='sum', help='pair reduction for margin loss')
     parser.add_argument('--checkpoint_path', type=str, required=False, help='path to checkpoint file')
+    parser.add_argument('--num_workers', type=int, default=None, required=False, help='number of DataLoader workers')
     
     start_time = time.time()
     
     params = parser.parse_args()
+    params.test_mode = False
     print(params,flush=True)
+
+    os.makedirs(params.output_dir, exist_ok=True)
+    model_out_dir = os.path.join(params.model_dir, params.output_model)
+    os.makedirs(model_out_dir, exist_ok=True)
     
     task = ESMFinetuner(params=params)
     dataloader = CoarseNFineJointDataLoader(params=params, collater=task.batch_converter)
-    checkpoint_callback = ModelCheckpoint(dirpath=format('%s/%s' % (params.model_dir,params.output_model)), save_top_k=-1, auto_insert_metric_name=True, monitor='validation_loss')
+    checkpoint_callback = ModelCheckpoint(dirpath=model_out_dir, save_top_k=-1, auto_insert_metric_name=True, monitor='validation_loss')
 
     logger = CSVLogger(params.output_dir, name=params.output_model)
-    trainer = Trainer(accelerator="cuda", strategy=DDPStrategy(find_unused_parameters=True),
+    use_cuda = torch.cuda.is_available()
+    accelerator = "cuda" if use_cuda else "cpu"
+    strategy = DDPStrategy(find_unused_parameters=True) if (use_cuda and torch.cuda.device_count() > 1) else "auto"
+    trainer = Trainer(accelerator=accelerator, strategy=strategy,
                       max_epochs=params.n_epoch, limit_train_batches=1.0,
-                      default_root_dir=format('%s/%s' % (params.model_dir,params.output_model)), callbacks=[checkpoint_callback],
-                      accumulate_grad_batches=2,
+                      default_root_dir=model_out_dir, callbacks=[checkpoint_callback],
+                      accumulate_grad_batches=params.accumulate_grad_batches,
                       val_check_interval=0.5,
                       gradient_clip_val=0.2,
+                      use_distributed_sampler=(params.weighted_sampler != 1),
                       logger=logger)
     if params.checkpoint_path:
         print('Reading checkpoint from..',params.checkpoint_path)
-        trainer.fit(model=task, datamodule=dataloader,ckpt_path=params.checkpoint_path)
+        safe_globals_ctx = (
+            torch.serialization.safe_globals([argparse.Namespace])
+            if hasattr(torch.serialization, "safe_globals")
+            else contextlib.nullcontext()
+        )
+        with safe_globals_ctx:
+            trainer.fit(model=task, datamodule=dataloader, ckpt_path=params.checkpoint_path)
     else:
         trainer.fit(model=task, datamodule=dataloader)  
 
 
     predictions = trainer.predict(model=task, dataloaders=[dataloader.val_dataloader()])
-    with open(format('%s/val_predictions.pkl' % params.output_dir), 'wb') as fout:
+    with open(os.path.join(params.output_dir, 'val_predictions.pkl'), 'wb') as fout:
         pickle.dump(predictions, fout)
     compute_sklearn_metrics(predictions,'validation',params)        
 
     predictions = trainer.predict(model=task, dataloaders=[dataloader.test_dataloader()])
-    with open(format('%s/test_predictions.pkl' % params.output_dir), 'wb') as fout:
+    with open(os.path.join(params.output_dir, 'test_predictions.pkl'), 'wb') as fout:
         pickle.dump(predictions, fout)
     compute_sklearn_metrics(predictions,'test',params)
 
